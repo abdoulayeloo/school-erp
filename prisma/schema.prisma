@@ -1,0 +1,452 @@
+// Prisma Schema for School ERP (Multi-Tenant)
+// Documentation: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider  = "postgresql"
+}
+
+// ============================================
+// ENUMS
+// ============================================
+
+/// User roles for RBAC (Role-Based Access Control)
+enum UserRole {
+  SUPER_ADMIN // Platform administrator (cross-tenant)
+  ADMIN // School administrator
+  TEACHER // Teacher/Instructor
+  ACCOUNTANT // Financial staff
+  PARENT // Parent/Tutor
+}
+
+/// Payment methods available in Senegal
+enum PaymentMethod {
+  WAVE // Wave Mobile Money (Priority)
+  ORANGE_MONEY // Orange Money (Priority)
+  CASH // Espèces - managed via "Caisse"
+  BANK_TRANSFER // Virement bancaire (rare)
+}
+
+/// Payment status lifecycle
+enum PaymentStatus {
+  PENDING // En attente
+  COMPLETED // Terminé
+  FAILED // Échoué
+  REFUNDED // Remboursé
+  CANCELLED // Annulé
+}
+
+/// Type of fee (Inscription, Mensualité, etc.)
+enum FeeType {
+  INSCRIPTION
+  TUITION // Scolarité/Mensualité
+  TRANSPORT
+  CANTEEN
+  OTHER
+}
+
+/// School cycles in Senegalese education system
+enum SchoolCycle {
+  PRESCOLAIRE // Petite, Moyenne, Grande Section
+  ELEMENTAIRE // CI, CP, CE1, CE2, CM1, CM2
+  MOYEN // 6ème, 5ème, 4ème, 3ème
+  SECONDAIRE // 2nde, 1ère, Terminale
+}
+
+/// Student gender
+enum Gender {
+  MALE
+  FEMALE
+}
+
+// ============================================
+// MODELS
+// ============================================
+
+/// School - The main tenant entity
+/// Each school is isolated and cannot access other schools' data
+model School {
+  id        String      @id @default(cuid())
+  name      String
+  slug      String      @unique
+  address   String?
+  phone     String?
+  email     String?
+  cycle     SchoolCycle
+  logo      String? // URL to logo image
+  isActive  Boolean     @default(true)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  // Relations
+  users    User[]
+  students Student[]
+  tutors   Tutor[]
+  classes  Class[]
+  fees     Fee[]
+  payments Payment[]
+  subjects Subject[]
+  schoolYears SchoolYear[]
+  holidays    Holiday[]
+
+  @@map("schools")
+}
+
+/// User - Authenticated users (staff, parents)
+model User {
+  id          String    @id @default(cuid())
+  email       String    @unique
+  firstName   String
+  lastName    String
+  phone       String?
+  role        UserRole  @default(PARENT)
+  isActive    Boolean   @default(true)
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // Multi-tenant: REQUIRED for data isolation
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  tutorProfile Tutor? // If role is PARENT
+  timetableSlots TimetableSlot[]
+
+  @@index([schoolId])
+  @@index([email])
+  @@map("users")
+}
+
+/// Class - School classes (e.g., "6ème A", "CM2 B")
+model Class {
+  id        String   @id @default(cuid())
+  name      String // e.g., "6ème A", "CM2 B"
+  level     String // e.g., "6ème", "CM2"
+  capacity  Int      @default(30)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Multi-tenant: REQUIRED for data isolation
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  students Student[]
+  timetableSlots TimetableSlot[]
+  evaluations Evaluation[]
+
+  @@unique([schoolId, name])
+  @@index([schoolId])
+  @@map("classes")
+}
+
+/// Student - Enrolled students
+model Student {
+  id          String   @id @default(cuid())
+  matricule   String // Unique student ID within school
+  firstName   String
+  lastName    String
+  dateOfBirth DateTime
+  gender      Gender
+  address     String?
+  photo       String? // URL to photo
+  isActive    Boolean  @default(true)
+  enrolledAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Multi-tenant: REQUIRED for data isolation
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Class relation
+  classId String?
+  class   Class?  @relation(fields: [classId], references: [id], onDelete: SetNull)
+
+  // Tutor relation
+  tutorId String?
+  tutor   Tutor?  @relation(fields: [tutorId], references: [id], onDelete: SetNull)
+
+  // Relations
+  payments    Payment[]
+  studentFees StudentFee[]
+  attendance  Attendance[]
+  grades      Grade[]
+
+  @@unique([schoolId, matricule])
+  @@index([schoolId])
+  @@index([classId])
+  @@index([tutorId])
+  @@map("students")
+}
+
+/// Tutor - Parent/Guardian (Tuteur)
+model Tutor {
+  id        String   @id @default(cuid())
+  firstName String
+  lastName  String
+  phone     String // Primary contact (SMS notifications)
+  email     String?
+  address   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Multi-tenant: REQUIRED for data isolation
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Link to User account (optional - tutor may not have app access)
+  userId String? @unique
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  // Relations
+  students Student[]
+
+  @@index([schoolId])
+  @@index([phone])
+  @@map("tutors")
+}
+
+/// Fee - Defined costs for the school
+model Fee {
+  id          String   @id @default(cuid())
+  name        String // e.g., "Inscription 2024", "Mensualité CM2"
+  amount      Int // In FCFA
+  type        FeeType
+  cycle       SchoolCycle? // Optional: specific to a cycle
+  level       String?      // Optional: specific to a level
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Multi-tenant
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  studentFees StudentFee[]
+
+  @@index([schoolId])
+  @@map("fees")
+}
+
+/// StudentFee - Assignment of a fee to a specific student
+model StudentFee {
+  id        String   @id @default(cuid())
+  dueDate   DateTime?
+  isPaid    Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  
+  feeId     String
+  fee       Fee @relation(fields: [feeId], references: [id], onDelete: Cascade)
+
+  payments  Payment[]
+
+  @@index([studentId])
+  @@index([feeId])
+  @@map("student_fees")
+}
+
+/// Payment - Financial transactions
+/// Note: All amounts in FCFA (no decimals)
+model Payment {
+  id            String        @id @default(cuid())
+  reference     String // Unique receipt number
+  amount        Int // Amount paid in FCFA
+  method        PaymentMethod
+  status        PaymentStatus @default(COMPLETED)
+  transactionId String? // Wave/OM Ref
+  paidAt        DateTime     @default(now())
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  // Multi-tenant
+  schoolId String
+  school   School @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  studentId String
+  student   Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  studentFeeId String?
+  studentFee   StudentFee? @relation(fields: [studentFeeId], references: [id], onDelete: SetNull)
+
+  @@unique([schoolId, reference])
+  @@index([schoolId])
+  @@index([studentId])
+  @@index([studentFeeId])
+  @@map("payments")
+}
+
+/// Subject - Academic subjects (e.g., "Mathématiques", "Français")
+model Subject {
+  id          String   @id @default(cuid())
+  name        String
+  code        String?  // e.g., "MATH", "FRAN"
+  coefficient Int      @default(1)
+  
+  // Multi-tenant
+  schoolId    String
+  school      School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  timetableSlots TimetableSlot[]
+  evaluations    Evaluation[]
+  
+  @@unique([schoolId, name])
+  @@index([schoolId])
+  @@map("subjects")
+}
+
+/// TimetableSlot - Schedule for a class
+model TimetableSlot {
+  id        String   @id @default(cuid())
+  dayOfWeek Int      // 1 (Monday) to 6 (Saturday)
+  startTime String   // "08:00"
+  endTime   String   // "10:00"
+  
+  // Relations
+  classId   String
+  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  
+  teacherId String
+  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  
+  subjectId String
+  subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  attendance Attendance[]
+
+  @@index([classId])
+  @@index([teacherId])
+  @@index([subjectId])
+  @@map("timetable_slots")
+}
+
+/// Attendance - Daily presence tracking
+model Attendance {
+  id        String   @id @default(cuid())
+  date      DateTime @default(now())
+  status    AttendanceStatus
+  comment   String?
+  
+  // Relations
+  studentId String
+  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  
+  // Optional: link to a specific slot
+  slotId    String?
+  slot      TimetableSlot? @relation(fields: [slotId], references: [id], onDelete: SetNull)
+
+  @@index([studentId, date])
+  @@index([slotId])
+  @@map("attendance")
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  JUSTIFIED
+}
+/// SchoolYear - Academic Year (e.g., "2024-2025")
+model SchoolYear {
+  id        String   @id @default(cuid())
+  name      String   // e.g., "2024-2025"
+  startDate DateTime
+  endDate   DateTime
+  isCurrent Boolean  @default(false)
+  
+  // Multi-tenant
+  schoolId  String
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  // Relations
+  terms     Term[]
+  
+  @@unique([schoolId, name])
+  @@map("school_years")
+}
+
+/// Term - e.g., "Trimestre 1", "Semestre 2"
+model Term {
+  id        String   @id @default(cuid())
+  name      String
+  startDate DateTime
+  endDate   DateTime
+  
+  schoolYearId String
+  schoolYear   SchoolYear @relation(fields: [schoolYearId], references: [id], onDelete: Cascade)
+
+  evaluations Evaluation[]
+
+  @@map("terms")
+}
+
+/// Holiday - School breaks
+model Holiday {
+  id        String   @id @default(cuid())
+  name      String
+  startDate DateTime
+  endDate   DateTime
+  
+  schoolId  String
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  @@map("holidays")
+}
+
+enum EvaluationType {
+  DEVOIR
+  COMPOSITION
+  AUTRE
+}
+
+/// Evaluation - A specific test or exam (e.g., "Devoir 1", "Composition")
+model Evaluation {
+  id        String         @id @default(cuid())
+  title     String         // e.g. "Devoir 1", "Compo Trimestre 1"
+  type      EvaluationType
+  maxScore  Float          @default(20.0)
+  weight    Float          @default(1.0) // Coefficient of the evaluation itself (e.g. Compo = 2)
+  date      DateTime       @default(now())
+
+  // Relations
+  subjectId String
+  subject   Subject @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  classId   String
+  class     Class   @relation(fields: [classId], references: [id], onDelete: Cascade)
+
+  termId    String
+  term      Term    @relation(fields: [termId], references: [id], onDelete: Cascade)
+
+  grades    Grade[]
+
+  @@map("evaluations")
+}
+
+/// Grade - A score for a student for a specific evaluation
+model Grade {
+  id           String     @id @default(cuid())
+  score        Float
+  comment      String?
+
+  evaluationId String
+  evaluation   Evaluation @relation(fields: [evaluationId], references: [id], onDelete: Cascade)
+
+  studentId    String
+  student      Student    @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([evaluationId, studentId])
+  @@map("grades")
+}
